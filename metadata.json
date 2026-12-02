@@ -1,0 +1,6 @@
+{
+  "name": "LifeOS Vision",
+  "description": "Intelligent AI camera vision assistant powered by Google Gemini with live scanning, multimodal Q&A, English and Telugu voice support, and consent-based local history.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
