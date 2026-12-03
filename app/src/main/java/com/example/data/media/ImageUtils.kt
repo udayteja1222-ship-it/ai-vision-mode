@@ -3,7 +3,10 @@ package com.example.data.media
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageFormat
 import android.graphics.Matrix
+import android.graphics.Rect
+import android.graphics.YuvImage
 import android.media.ExifInterface
 import android.net.Uri
 import androidx.camera.core.ImageProxy
@@ -61,30 +64,97 @@ object ImageUtils {
 
     fun imageProxyToBitmap(imageProxy: ImageProxy): Bitmap? {
         return try {
-            val buffer = imageProxy.planes.firstOrNull()?.buffer ?: return null
-            val bytes = ByteArray(buffer.remaining())
-            buffer.get(bytes)
+            val rawBitmap = if (imageProxy.format == ImageFormat.JPEG) {
+                val buffer = imageProxy.planes.firstOrNull()?.buffer ?: return null
+                val bytes = ByteArray(buffer.remaining())
+                buffer.get(bytes)
 
-            val boundsOptions = BitmapFactory.Options().apply {
-                inJustDecodeBounds = true
-            }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, boundsOptions)
+                val boundsOptions = BitmapFactory.Options().apply {
+                    inJustDecodeBounds = true
+                }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, boundsOptions)
 
-            val sampleSize = calculateInSampleSize(
-                boundsOptions.outWidth,
-                boundsOptions.outHeight,
-                MAX_DIMENSION_PX,
-                MAX_DIMENSION_PX
-            )
-            val decodeOptions = BitmapFactory.Options().apply {
-                inSampleSize = sampleSize
-                inPreferredConfig = Bitmap.Config.ARGB_8888
-            }
-            val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOptions)
-                ?: return null
-            val rotated = rotateBitmapIfNeeded(bitmap, imageProxy.imageInfo.rotationDegrees)
+                val sampleSize = calculateInSampleSize(
+                    boundsOptions.outWidth,
+                    boundsOptions.outHeight,
+                    MAX_DIMENSION_PX,
+                    MAX_DIMENSION_PX
+                )
+                val decodeOptions = BitmapFactory.Options().apply {
+                    inSampleSize = sampleSize
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOptions)
+            } else {
+                imageProxy.toBitmap()
+            } ?: return null
+
+            val rotated = rotateBitmapIfNeeded(rawBitmap, imageProxy.imageInfo.rotationDegrees)
             scaleDownIfNeeded(rotated, MAX_DIMENSION_PX)
-        } catch (e: Exception) {
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun imageAnalysisProxyToJpeg(
+        imageProxy: ImageProxy,
+        maxDimensionPx: Int = 768,
+        jpegQuality: Int = 75
+    ): ByteArray? {
+        var rawBitmap: Bitmap? = null
+        var rotated: Bitmap? = null
+        var scaled: Bitmap? = null
+        return try {
+            rawBitmap = try {
+                imageProxy.toBitmap()
+            } catch (_: Exception) {
+                yuvProxyToBitmapFallback(imageProxy)
+            } ?: return null
+
+            rotated = rotateBitmapIfNeeded(rawBitmap, imageProxy.imageInfo.rotationDegrees)
+            scaled = scaleDownIfNeeded(rotated, maxDimensionPx)
+            val out = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)
+            out.toByteArray()
+        } catch (_: Exception) {
+            null
+        } finally {
+            if (scaled != null && scaled !== rotated && !scaled.isRecycled) {
+                scaled.recycle()
+            }
+            if (rotated != null && rotated !== rawBitmap && !rotated.isRecycled) {
+                rotated.recycle()
+            }
+            if (rawBitmap != null && !rawBitmap.isRecycled) {
+                rawBitmap.recycle()
+            }
+        }
+    }
+
+    private fun yuvProxyToBitmapFallback(imageProxy: ImageProxy): Bitmap? {
+        if (imageProxy.format != ImageFormat.YUV_420_888 || imageProxy.planes.size < 3) {
+            return null
+        }
+        return try {
+            val yBuffer = imageProxy.planes[0].buffer
+            val uBuffer = imageProxy.planes[1].buffer
+            val vBuffer = imageProxy.planes[2].buffer
+
+            val ySize = yBuffer.remaining()
+            val uSize = uBuffer.remaining()
+            val vSize = vBuffer.remaining()
+
+            val nv21 = ByteArray(ySize + uSize + vSize)
+            yBuffer.get(nv21, 0, ySize)
+            vBuffer.get(nv21, ySize, vSize)
+            uBuffer.get(nv21, ySize + vSize, uSize)
+
+            val yuvImage = YuvImage(nv21, ImageFormat.NV21, imageProxy.width, imageProxy.height, null)
+            val jpegStream = ByteArrayOutputStream()
+            yuvImage.compressToJpeg(Rect(0, 0, imageProxy.width, imageProxy.height), 82, jpegStream)
+            val jpegBytes = jpegStream.toByteArray()
+            BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size)
+        } catch (_: Exception) {
             null
         }
     }

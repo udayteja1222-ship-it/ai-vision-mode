@@ -13,6 +13,8 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.data.ai.FirebaseGeminiVisionService
 import com.example.data.ai.VisionAiService
+import com.example.data.live.FirebaseLiveVisionClient
+import com.example.data.live.LiveVisionClient
 import com.example.data.local.ConsentPreferencesRepository
 import com.example.data.local.ConsentStore
 import com.example.data.local.VisionDatabase
@@ -22,18 +24,25 @@ import com.example.data.media.ImageUtils
 import com.example.data.media.VoiceAssistantManager
 import com.example.domain.AnalysisUiState
 import com.example.domain.ConsentState
+import com.example.domain.LiveCameraStatus
+import com.example.domain.LiveSessionStatus
+import com.example.domain.LiveVisionUiState
 import com.example.domain.SavedVisionRecord
 import com.example.domain.VisionChatMessage
 import com.example.domain.VisionFocusMode
 import com.example.domain.VisionLanguage
 import com.example.domain.VisionScreen
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -49,10 +58,12 @@ class VisionViewModel(
     private val historyStore: VisionHistoryStore,
     private val consentRepo: ConsentStore,
     private val voiceManager: VoiceAssistantManager,
+    private val liveClient: LiveVisionClient = FirebaseLiveVisionClient(),
     private val networkChecker: () -> Boolean = { isDeviceOnline(application) },
     private val imageDecoder: suspend (Uri) -> Bitmap? = { uri ->
         ImageUtils.decodeUriToBitmap(application, uri)
-    }
+    },
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : AndroidViewModel(application) {
 
     private val _currentScreen = MutableStateFlow(VisionScreen.CAMERA)
@@ -85,6 +96,64 @@ class VisionViewModel(
     private val _consentState = MutableStateFlow(ConsentState.UNDECIDED)
     val consentState: StateFlow<ConsentState> = _consentState.asStateFlow()
 
+    private val _liveActive = MutableStateFlow(false)
+    private val _liveMuted = MutableStateFlow(false)
+    private val _livePaused = MutableStateFlow(false)
+    private val _liveVideoEnabled = MutableStateFlow(true)
+    private val _liveCameraAvailable = MutableStateFlow(false)
+    private val _livePreFlightError = MutableStateFlow<String?>(null)
+
+    private data class LiveControlsState(
+        val active: Boolean,
+        val muted: Boolean,
+        val paused: Boolean,
+        val videoEnabled: Boolean,
+        val cameraAvailable: Boolean,
+        val preFlightError: String?
+    )
+
+    private val liveControlsFlow = combine(
+        _liveActive,
+        _liveMuted,
+        _livePaused,
+        _liveVideoEnabled,
+        _liveCameraAvailable
+    ) { active, muted, paused, videoEnabled, camAvailable ->
+        LiveControlsState(active, muted, paused, videoEnabled, camAvailable, null)
+    }.combine(_livePreFlightError) { controls, preError ->
+        controls.copy(preFlightError = preError)
+    }
+
+    val liveUiState: StateFlow<LiveVisionUiState> = combine(
+        liveClient.state,
+        liveControlsFlow
+    ) { clientState, controls ->
+        val cameraStatus = when {
+            !controls.active -> LiveCameraStatus.INACTIVE
+            !controls.cameraAvailable -> LiveCameraStatus.UNAVAILABLE
+            controls.paused || !controls.videoEnabled -> LiveCameraStatus.PAUSED
+            else -> LiveCameraStatus.STREAMING
+        }
+        val effectiveStatus = if (controls.preFlightError != null && clientState.status == LiveSessionStatus.IDLE) {
+            LiveSessionStatus.ERROR
+        } else {
+            clientState.status
+        }
+        LiveVisionUiState(
+            isActive = controls.active,
+            status = effectiveStatus,
+            cameraStatus = cameraStatus,
+            isMuted = controls.muted,
+            isPaused = controls.paused,
+            isVideoStreamingEnabled = controls.videoEnabled,
+            micLevel = if (controls.muted || controls.paused) 0f else clientState.micLevel,
+            aiAudioLevel = if (controls.paused) 0f else clientState.aiAudioLevel,
+            transcripts = clientState.transcripts,
+            errorMessage = controls.preFlightError ?: clientState.errorMessage,
+            statusNotice = clientState.statusNotice
+        )
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, LiveVisionUiState())
+
     val historyRecords: StateFlow<List<SavedVisionRecord>> = historyStore.historyRecords
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
 
@@ -96,6 +165,7 @@ class VisionViewModel(
 
     private var analysisJob: Job? = null
     private var chatJob: Job? = null
+    private var liveSessionJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -119,6 +189,74 @@ class VisionViewModel(
         _selectedLanguage.value = language
         viewModelScope.launch {
             consentRepo.setPreferredLanguage(language)
+            if (_liveActive.value) {
+                liveClient.setLanguageHint(language)
+            }
+        }
+    }
+
+    fun startLiveConversation() {
+        voiceManager.stopListening()
+        voiceManager.stopSpeaking()
+        _cameraError.value = null
+        _liveActive.value = true
+        _liveMuted.value = false
+        _livePaused.value = false
+        _liveVideoEnabled.value = true
+        _livePreFlightError.value = null
+
+        val language = _selectedLanguage.value
+        if (!networkChecker()) {
+            _livePreFlightError.value = if (language == VisionLanguage.TELUGU) {
+                "ఇంటర్నెట్ కనెక్షన్ లేదు. లైవ్ సంభాషణ కోసం నెట్‌వర్క్ తనిఖీ చేయండి."
+            } else {
+                "No internet connection detected. Connect to a network to start Gemini Live."
+            }
+            return
+        }
+
+        liveSessionJob?.cancel()
+        liveSessionJob = viewModelScope.launch {
+            liveClient.startSession(viewModelScope, language)
+        }
+    }
+
+    fun endLiveConversation() {
+        _liveActive.value = false
+        _liveMuted.value = false
+        _livePaused.value = false
+        _livePreFlightError.value = null
+        liveSessionJob?.cancel()
+        liveSessionJob = null
+        viewModelScope.launch {
+            liveClient.endSession()
+        }
+    }
+
+    fun toggleLiveMute() {
+        val next = !_liveMuted.value
+        _liveMuted.value = next
+        liveClient.setMuted(next)
+    }
+
+    fun toggleLivePause() {
+        val next = !_livePaused.value
+        _livePaused.value = next
+        liveClient.setPaused(next)
+    }
+
+    fun toggleLiveVideoStreaming() {
+        _liveVideoEnabled.value = !_liveVideoEnabled.value
+    }
+
+    fun onLiveCameraAvailabilityChanged(available: Boolean) {
+        _liveCameraAvailable.value = available
+    }
+
+    fun onLiveCameraFrame(jpegBytes: ByteArray) {
+        if (!_liveActive.value || _livePaused.value || !_liveVideoEnabled.value) return
+        viewModelScope.launch(ioDispatcher) {
+            liveClient.sendVideoFrame(jpegBytes)
         }
     }
 
@@ -368,6 +506,9 @@ class VisionViewModel(
     fun openHistory() {
         voiceManager.stopListening()
         voiceManager.stopSpeaking()
+        if (_liveActive.value) {
+            endLiveConversation()
+        }
         _currentScreen.value = VisionScreen.HISTORY
     }
 
@@ -421,6 +562,10 @@ class VisionViewModel(
     override fun onCleared() {
         super.onCleared()
         voiceManager.release()
+        _liveActive.value = false
+        CoroutineScope(Dispatchers.IO).launch {
+            liveClient.endSession()
+        }
     }
 
     companion object {
@@ -434,7 +579,8 @@ class VisionViewModel(
                         aiService = FirebaseGeminiVisionService(),
                         historyStore = VisionHistoryRepository(application, db.visionHistoryDao()),
                         consentRepo = ConsentPreferencesRepository(application),
-                        voiceManager = VoiceAssistantManager(application)
+                        voiceManager = VoiceAssistantManager(application),
+                        liveClient = FirebaseLiveVisionClient()
                     ) as T
                 }
             }

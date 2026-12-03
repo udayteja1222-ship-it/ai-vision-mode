@@ -65,6 +65,7 @@ fun LifeOSVisionApp(viewModel: VisionViewModel) {
     val consentState by viewModel.consentState.collectAsStateWithLifecycle()
     val historyRecords by viewModel.historyRecords.collectAsStateWithLifecycle()
     val cameraError by viewModel.cameraError.collectAsStateWithLifecycle()
+    val liveState by viewModel.liveUiState.collectAsStateWithLifecycle()
     val isSendingChat by viewModel.isSendingChat.collectAsStateWithLifecycle()
     val isListening by viewModel.isListening.collectAsStateWithLifecycle()
     val partialTranscript by viewModel.partialTranscript.collectAsStateWithLifecycle()
@@ -85,13 +86,21 @@ fun LifeOSVisionApp(viewModel: VisionViewModel) {
                     selectedFocusMode = selectedFocusMode,
                     historyCount = historyRecords.size,
                     cameraError = cameraError,
+                    liveState = liveState,
                     onSelectLanguage = viewModel::setLanguage,
                     onSelectFocusMode = viewModel::selectFocusMode,
                     onImageCaptured = viewModel::onImageCaptured,
                     onGalleryUriSelected = viewModel::onGalleryUriSelected,
                     onOpenHistory = viewModel::openHistory,
                     onCameraFailure = viewModel::onCameraFailure,
-                    onDismissCameraError = viewModel::clearCameraError
+                    onDismissCameraError = viewModel::clearCameraError,
+                    onStartLiveConversation = viewModel::startLiveConversation,
+                    onEndLiveConversation = viewModel::endLiveConversation,
+                    onToggleLiveMute = viewModel::toggleLiveMute,
+                    onToggleLivePause = viewModel::toggleLivePause,
+                    onToggleLiveVideoStreaming = viewModel::toggleLiveVideoStreaming,
+                    onLiveCameraAvailabilityChanged = viewModel::onLiveCameraAvailabilityChanged,
+                    onLiveCameraFrame = viewModel::onLiveCameraFrame
                 )
             }
 
